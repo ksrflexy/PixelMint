@@ -15,7 +15,7 @@ using System.Text.RegularExpressions;
 using System.Net;
 using System.Security.Cryptography;
 using Microsoft.Win32;
-[assembly:System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly:System.Reflection.AssemblyVersion("0.2.0.0")]
 [assembly:System.Reflection.AssemblyCompany("Batuhan Keser")]
 [assembly:System.Reflection.AssemblyProduct("PixelMint")]
 namespace PixelMint
@@ -199,7 +199,8 @@ class App : Form
         BackColor = Navy;
         ForeColor = Ink;
         Font = Face(15);
-        L(T("Çevrimdışı arka plan kaldırma", "Local background removal"), 99, 55, 575, 28, 15, false, Stone);
+        L(T("Fotoğraflarınız bu bilgisayarda kalır.", "Your photos stay on this PC."), 99, 55, 575, 28, 15,
+          true, Accent);
         B(en ? "TR" : "EN", 730, 29, 62,
           () =>
           {
@@ -211,7 +212,7 @@ class App : Form
           },
           false, 36);
         Info = L(T("Hazır", "Ready"), 28, 495, 670, 44, 14, false, Stone);
-        L("v0.1.0", 740, 495, 60, 44, 13, true, Accent);
+        L("v0.2.0", 740, 495, 60, 44, 13, true, Accent);
         Setup();
     }
 
@@ -225,6 +226,33 @@ class App : Form
             return;
         }
 
+        if (args.Length == 2 && args[0] == "--test-model")
+        {
+            string path = Path.GetFullPath(args[1]);
+            Assert(ValidModel(path));
+            Task.Run(() => WithSession(path,
+                                       infer =>
+                                       {
+                                           using (var sample = new Bitmap(128, 96))
+                                           {
+                                               using (var g = Graphics.FromImage(sample))
+                                               {
+                                                   g.Clear(Color.White);
+                                                   g.FillEllipse(Brushes.DarkRed, 24, 8, 80, 80);
+                                               }
+                                               for (int i = 0; i < 2; i++)
+                                                   using (var image = infer(sample))
+                                                   {
+                                                       Assert(image.Size == sample.Size);
+                                                       Assert(image.GetPixel(64, 48).A >
+                                                              image.GetPixel(0, 0).A);
+                                                   }
+                                           }
+                                       }))
+                .GetAwaiter()
+                .GetResult();
+            return;
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         try
@@ -244,17 +272,17 @@ class App : Form
             MessageBox.Show(e.Message, Brand);
         }
     }
-    static void Assert(bool ok)
+    static void Assert(bool ok, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
         if (!ok)
-            throw new Exception(Brand + " test failed");
+            throw new Exception(Brand + " test failed " + line);
     }
 
     const string Origin = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx";
     const string Digest = "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8";
     const int Side = 320, N = 102400;
     Bitmap source, output;
-    PictureBox preview;
+    Canvas preview;
     bool busy;
     static bool ValidModel(string p)
     {
@@ -280,20 +308,14 @@ class App : Form
         }
         return x;
     }
-    static float[] Infer(string path, float[] data)
+    static float[] Infer(Windows.AI.MachineLearning.LearningModelSession sess, float[] data)
     {
-        using (var model = Windows.AI.MachineLearning.LearningModel.LoadFromFilePath(path)) using (
-            var sess = new Windows.AI.MachineLearning.LearningModelSession(model))
-        {
-            var bindings = new Windows.AI.MachineLearning.LearningModelBinding(sess);
-            var tensor =
-                Windows.AI.MachineLearning.TensorFloat.CreateFromArray(new long[] { 1, 3, Side, Side }, data);
-            bindings.Bind("input.1", tensor);
-            var result = sess.Evaluate(bindings, "PixelMint");
-            return ((Windows.AI.MachineLearning.TensorFloat)result.Outputs["1959"])
-                .GetAsVectorView()
-                .ToArray();
-        }
+        var bindings = new Windows.AI.MachineLearning.LearningModelBinding(sess);
+        var tensor =
+            Windows.AI.MachineLearning.TensorFloat.CreateFromArray(new long[] { 1, 3, Side, Side }, data);
+        bindings.Bind("input.1", tensor);
+        var result = sess.Evaluate(bindings, "PixelMint");
+        return ((Windows.AI.MachineLearning.TensorFloat)result.Outputs["1959"]).GetAsVectorView().ToArray();
     }
     static Bitmap Apply(Bitmap src, float[] values)
     {
@@ -332,7 +354,11 @@ class App : Form
                         Marshal.Copy(pos, row, 0, row.Length);
                         Marshal.Copy(IntPtr.Add(mp.Scan0, y * mp.Stride), alpha, 0, row.Length);
                         for (int k = 3; k < row.Length; k += 4)
+                        {
                             row[k] = (byte)(row[k] * alpha[k - 3] / 255);
+                            if (row[k] == 0)
+                                row[k - 1] = row[k - 2] = row[k - 3] = 0;
+                        }
                         Marshal.Copy(row, 0, pos, row.Length);
                     }
                 }
@@ -345,39 +371,381 @@ class App : Form
             }
         }
     }
-    async void Cut()
+    // The editor owns only history. The parent retains both bitmaps.
+    sealed class Canvas : Control
     {
-        if (busy || source == null)
-            return;
-        busy = true;
+        public Bitmap original, cutout;
+        public bool compare, restore;
+        public int radius = 12;
+        public float zoom = 1;
+        public Action Changed, Edited;
+        PointF offset, last;
+        Point cursor, anchor;
+        bool drawing, panning, hover;
+        readonly List<byte[]> history = new List<byte[]>();
+        public bool CanUndo
+        {
+            get {
+                return history.Count != 0;
+            }
+        }
+        public Canvas()
+        {
+            DoubleBuffered = true;
+            BackColor = Card;
+            Cursor = Cursors.Cross;
+        }
+        public void Set(Bitmap photo, Bitmap result)
+        {
+            history.Clear();
+            original = photo;
+            cutout = result;
+            drawing = panning = compare = false;
+            Zoom(1);
+        }
+        float ScaleFactor
+        {
+            get {
+                return original == null
+                           ? 1
+                           : zoom * Math.Min(Width / (float)original.Width, Height / (float)original.Height);
+            }
+        }
+        RectangleF BoundsOfPhoto()
+        {
+            float w = original.Width * ScaleFactor, h = original.Height * ScaleFactor;
+            return new RectangleF((Width - w) / 2 + offset.X, (Height - h) / 2 + offset.Y, w, h);
+        }
+        static float Limit(float value, float max)
+        {
+            max = Math.Max(0, max);
+            return Math.Max(-max, Math.Min(max, value));
+        }
+        void Clamp()
+        {
+            if (original == null)
+                return;
+            offset.X = Limit(offset.X, (original.Width * ScaleFactor - Width) / 2);
+            offset.Y = Limit(offset.Y, (original.Height * ScaleFactor - Height) / 2);
+        }
+        public void Zoom(float value, Point? point = null)
+        {
+            float next = Math.Max(1, Math.Min(64, value));
+            Point p = point ?? new Point(Width / 2, Height / 2);
+            float x = p.X - Width / 2f, y = p.Y - Height / 2f;
+            offset = new PointF(x + (offset.X - x) * next / zoom, y + (offset.Y - y) * next / zoom);
+            zoom = next;
+            Clamp();
+            Changed?.Invoke();
+            Invalidate();
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (!drawing && !panning)
+                Zoom(zoom * (e.Delta > 0 ? 1.35f : 1 / 1.35f), e.Location);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            if (original == null)
+            {
+                using (var f = Face(19, true)) TextRenderer.DrawText(
+                    g, T("JPG veya PNG aç", "Open a JPG or PNG"), f, ClientRectangle, Stone,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                return;
+            }
+            var area = BoundsOfPhoto();
+            g.SetClip(area);
+            using (var tile = new HatchBrush(HatchStyle.LargeCheckerBoard, Color.FromArgb(72, 82, 99),
+                                             Color.FromArgb(53, 62, 79)))
+                g.FillRectangle(tile, ClientRectangle);
+            g.InterpolationMode =
+                ScaleFactor >= 2 ? InterpolationMode.NearestNeighbor : InterpolationMode.Bilinear;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(compare || cutout == null ? original : cutout, area);
+            if (cutout == null || compare || !hover || panning)
+                return;
+            float r = Math.Max(2, radius * ScaleFactor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Navy, 3)) g.DrawEllipse(pen, cursor.X - r, cursor.Y - r, 2 * r, 2 * r);
+            using (var pen = new Pen(restore ? Accent : Color.White, 1))
+                g.DrawEllipse(pen, cursor.X - r, cursor.Y - r, 2 * r, 2 * r);
+        }
+        PointF Pixel(Point p)
+        {
+            var b = BoundsOfPhoto();
+            return new PointF((p.X - b.Left) / ScaleFactor, (p.Y - b.Top) / ScaleFactor);
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (original == null || drawing || panning)
+                return;
+            Focus();
+            if (e.Button == MouseButtons.Right)
+            {
+                anchor = e.Location;
+                panning = Capture = true;
+                return;
+            }
+            if (compare || cutout == null || e.Button != MouseButtons.Left ||
+                !BoundsOfPhoto().Contains(e.Location))
+                return;
+            int cap = Math.Min(20, 48000000 / (cutout.Width * cutout.Height));
+            while (history.Count >= cap)
+                history.RemoveAt(0);
+            history.Add(Alpha(cutout));
+            Edited?.Invoke();
+            drawing = Capture = true;
+            last = Pixel(e.Location);
+            Stroke(cutout, original, last, last, radius, restore);
+            Changed?.Invoke();
+            Invalidate();
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            hover = true;
+            cursor = e.Location;
+            if (panning)
+            {
+                offset.X += e.X - anchor.X;
+                offset.Y += e.Y - anchor.Y;
+                anchor = e.Location;
+                Clamp();
+            }
+            if (drawing)
+            {
+                var end = Pixel(e.Location);
+                Stroke(cutout, original, last, end, radius, restore);
+                last = end;
+            }
+            Invalidate();
+        }
+        protected override void OnMouseUp(MouseEventArgs e) { Capture = drawing = panning = false; }
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture)
+                drawing = panning = false;
+        }
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            Invalidate();
+        }
+        public void Undo()
+        {
+            if (!CanUndo || drawing)
+                return;
+            Alpha(cutout, history[history.Count - 1], original);
+            history.RemoveAt(history.Count - 1);
+            Edited?.Invoke();
+            compare = false;
+            Changed?.Invoke();
+            Invalidate();
+        }
+    }
+    // PNG RGB is immutable. History stores only transparency, up to 48 MB.
+    static byte[] Alpha(Bitmap b, byte[] saved = null, Bitmap source = null)
+    {
+        var data = saved ?? new byte[b.Width * b.Height];
+        var rect = new Rectangle(Point.Empty, b.Size);
+        var px = b.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        BitmapData orig = null;
         try
         {
-            string model = FileAt("u2netp.onnx");
-            if (!ValidModel(model))
+            if (saved != null)
+                orig = source.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var row = new byte[rect.Width * 4];
+            for (int y = 0; y < rect.Height; y++)
             {
-                if (!Ask(T("İlk kullanım için GitHub’dan 4,4 MB U²-Net modelini indir? Fotoğraf gönderilmez.",
-                           "Download the 4.4 MB U²-Net model from GitHub? No photo is sent.")))
-                    return;
-                Say(T("Model indiriliyor…", "Downloading model…"));
-                string tmp = model + ".download";
-                using (var c = new WebClient()) await c.DownloadFileTaskAsync(new Uri(Origin), tmp);
-                if (!ValidModel(tmp))
-                {
-                    File.Delete(tmp);
-                    throw new InvalidDataException("SHA-256 mismatch");
-                }
-                if (File.Exists(model))
-                    File.Replace(tmp, model, null);
-                else
-                    File.Move(tmp, model);
+                var p = IntPtr.Add(px.Scan0, y * px.Stride);
+                Marshal.Copy(orig == null ? p : IntPtr.Add(orig.Scan0, y * orig.Stride), row, 0, row.Length);
+                for (int i = 0, j = y * rect.Width; i < rect.Width; i++, j++)
+                    if (saved == null)
+                        data[j] = row[4 * i + 3];
+                    else
+                    {
+                        row[4 * i + 3] = data[j];
+                        if (data[j] == 0)
+                            row[4 * i] = row[4 * i + 1] = row[4 * i + 2] = 0;
+                    }
+                if (saved != null)
+                    Marshal.Copy(row, 0, p, row.Length);
             }
-            Say(T("Yerel model çalışıyor…", "Running locally…"));
-            var result = await Task.Run(() => Apply(source, Infer(model, Prepare(source))));
-            preview.Image = result;
-            if (output != null)
-                output.Dispose();
+        }
+        finally
+        {
+            if (orig != null)
+                source.UnlockBits(orig);
+            b.UnlockBits(px);
+        }
+        return data;
+    }
+    // Distance to a line segment keeps fast drags continuous. Only touch intersecting rows.
+    static void Stroke(Bitmap dst, Bitmap src, PointF a, PointF b, int radius, bool restore)
+    {
+        float dx = b.X - a.X, dy = b.Y - a.Y, length = dx * dx + dy * dy;
+        var region = Rectangle.Intersect(new Rectangle(Point.Empty, dst.Size),
+                                         Rectangle.FromLTRB((int)Math.Floor(Math.Min(a.X, b.X)) - radius,
+                                                            (int)Math.Floor(Math.Min(a.Y, b.Y)) - radius,
+                                                            (int)Math.Ceiling(Math.Max(a.X, b.X)) + radius,
+                                                            (int)Math.Ceiling(Math.Max(a.Y, b.Y)) + radius));
+        if (region.Width <= 0 || region.Height <= 0)
+            return;
+        var pixels = dst.LockBits(region, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        BitmapData original = null;
+        try
+        {
+            if (restore)
+                original = src.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var row = new byte[region.Width * 4];
+            var raw = new byte[row.Length];
+            for (int j = 0; j < region.Height; j++)
+            {
+                float y = region.Top + j + .5f - a.Y;
+                float u = dy == 0 ? 0 : (y - radius) / dy;
+                float v = dy == 0 ? 1 : (y + radius) / dy;
+                float x1 = a.X + dx * Math.Max(0, Math.Min(1, u));
+                float x2 = a.X + dx * Math.Max(0, Math.Min(1, v));
+                int start = Math.Max(region.Left, (int)Math.Floor(Math.Min(x1, x2)) - radius);
+                int end = Math.Min(region.Right, (int)Math.Ceiling(Math.Max(x1, x2)) + radius);
+                if (start >= end)
+                    continue;
+                int shift = (start - region.Left) * 4, bytes = (end - start) * 4;
+                var pos = IntPtr.Add(pixels.Scan0, j * pixels.Stride + shift);
+                Marshal.Copy(pos, row, 0, bytes);
+                if (restore)
+                    Marshal.Copy(IntPtr.Add(original.Scan0, j * original.Stride + shift), raw, 0, bytes);
+                for (int i = 3; i < bytes; i += 4)
+                {
+                    float x = start + i / 4 + .5f - a.X;
+                    float t = length == 0 ? 0 : Math.Max(0, Math.Min(1, (x * dx + y * dy) / length));
+                    float ex = x - t * dx, ey = y - t * dy;
+                    double coverage =
+                        Math.Min(1, (radius - Math.Sqrt(ex * ex + ey * ey)) / Math.Max(.5, radius * .23));
+                    if (coverage > 0)
+                    {
+                        row[i] = (byte)Math.Round(row[i] + (raw[i] - row[i]) * coverage);
+                        if (row[i] == 0)
+                            row[i - 1] = row[i - 2] = row[i - 3] = 0;
+                        else if (restore)
+                            Buffer.BlockCopy(raw, i - 3, row, i - 3, 3);
+                    }
+                }
+                Marshal.Copy(row, 0, pos, bytes);
+            }
+        }
+        finally
+        {
+            if (original != null)
+                src.UnlockBits(original);
+            dst.UnlockBits(pixels);
+        }
+    }
+    Button open, remove, compare, export, batch, erase, recover, undo, minus, plus, fit;
+    volatile bool cancel;
+    bool batching, dirty;
+    Label brushSize;
+    TrackBar brush;
+    const string Filter = "JPEG / PNG|*.jpg;*.jpeg;*.png";
+    static Bitmap LoadPhoto(string path)
+    {
+        using (var img = Image.FromFile(path))
+        {
+            if ((long)img.Width * img.Height > 24000000 || img.Width > 32767 || img.Height > 32767)
+                throw new InvalidDataException("Max 24 MP / 32767 px");
+            return new Bitmap(img);
+        }
+    }
+    static void WritePng(Bitmap result, string path)
+    {
+        using (var f = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            result.Save(f, ImageFormat.Png);
+    }
+    static string ExportCopy(Bitmap result, string dir, string path)
+    {
+        string stem = Path.GetFileNameWithoutExtension(path) + "-cutout";
+        for (int i = 1;; i++)
+        {
+            string outputPath = Path.Combine(dir, stem + (i == 1 ? "" : "-" + i) + ".png");
+            FileStream stream;
+            try
+            {
+                stream = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            }
+            catch (IOException) when (File.Exists(outputPath))
+            {
+                continue;
+            }
+            try
+            {
+                using (stream) result.Save(stream, ImageFormat.Png);
+            }
+            catch
+            {
+                File.Delete(outputPath);
+                throw;
+            }
+            return outputPath;
+        }
+    }
+    async Task<string> ModelPath()
+    {
+        string path = FileAt("u2netp.onnx");
+        if (ValidModel(path))
+            return path;
+        if (!Ask(T("GitHub’dan 4,4 MB model indirilsin mi? Fotoğraflar gönderilmez.",
+                   "Download the 4.4 MB model from GitHub? Photos stay on this PC.")))
+            return null;
+        Say(T("Model indiriliyor…", "Downloading model…"));
+        string tmp = path + ".download";
+        try
+        {
+            using (var c = new WebClient()) await c.DownloadFileTaskAsync(new Uri(Origin), tmp);
+            if (!ValidModel(tmp))
+                throw new InvalidDataException("SHA-256 mismatch");
+            if (File.Exists(path))
+                File.Replace(tmp, path, null);
+            else
+                File.Move(tmp, path);
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+                File.Delete(tmp);
+        }
+        return path;
+    }
+    static void WithSession(string path, Action<Func<Bitmap, Bitmap>> run)
+    {
+        using (var model = Windows.AI.MachineLearning.LearningModel.LoadFromFilePath(path)) using (
+            var session = new Windows.AI.MachineLearning.LearningModelSession(model))
+            run(b => Apply(b, Infer(session, Prepare(b))));
+    }
+    bool Discard()
+    {
+        return !dirty || Ask(T("Kaydedilmemiş düzenlemeler silinsin mi?", "Discard unsaved brush edits?"));
+    }
+    async void Cut()
+    {
+        if (busy || source == null || !Discard())
+            return;
+        Busy(true);
+        try
+        {
+            string path = await ModelPath();
+            if (path == null)
+                return;
+            Say(T("Bu bilgisayarda işleniyor…", "Processing on this PC…"));
+            Bitmap result = null;
+            using (var input = (Bitmap)source.Clone())
+                await Task.Run(() => WithSession(path, infer => result = infer(input)));
+            var old = output;
             output = result;
-            Say(T("PNG olarak kaydedebilirsin.", "Ready to export as PNG."));
+            dirty = false;
+            preview.Set(source, output);
+            old?.Dispose();
+            Say(T("Sol tuşla düzelt • Sağ tuşla kaydır • Tekerlekle yakınlaştır",
+                  "Left drag to brush • Right drag to pan • Scroll to zoom"));
         }
         catch (Exception e)
         {
@@ -386,73 +754,200 @@ class App : Form
         }
         finally
         {
-            busy = false;
+            Busy(false);
         }
+    }
+    static int ProcessFiles(string[] paths, string dir, Func<Bitmap, Bitmap> infer, Func<bool> cancelled,
+                            Action<int> progress, List<string> errors)
+    {
+        int saved = 0;
+        for (int i = 0; i < paths.Length && !cancelled(); i++)
+        {
+            progress(i + 1);
+            try
+            {
+                using (var photo = LoadPhoto(paths[i])) using (var result = infer(photo))
+                    ExportCopy(result, dir, paths[i]);
+                saved++;
+            }
+            catch (Exception e)
+            {
+                errors.Add(Path.GetFileName(paths[i]) + " — " + e.Message);
+            }
+        }
+        return saved;
+    }
+    async void Batch()
+    {
+        if (batching)
+        {
+            cancel = true;
+            batch.Enabled = false;
+            Say(T("Bu görselden sonra duracak.", "Stopping after the current image."));
+            return;
+        }
+        if (busy)
+            return;
+        string[] paths;
+        using (var d = new OpenFileDialog { Filter = Filter, Multiselect = true })
+        {
+            if (d.ShowDialog(this) != DialogResult.OK)
+                return;
+            paths = d.FileNames;
+        }
+        string dir =
+            Folder(T("Yeni PNG dosyalarının kaydedileceği klasör", "Choose an output folder for new PNGs"));
+        if (dir == null)
+            return;
+        cancel = false;
+        Busy(true, true);
+        try
+        {
+            string model = await ModelPath();
+            if (model == null || cancel)
+                return;
+            var errors = new List<string>();
+            int saved = 0;
+            await Task.Run(
+                () => WithSession(
+                    model, infer => saved = ProcessFiles(
+                               paths, dir, infer, () => cancel,
+                               index => Invoke((Action)(() => Say(index + " / " + paths.Length + "   " +
+                                                                  Path.GetFileName(paths[index - 1])))),
+                               errors)));
+            string summary = (cancel ? T("Durduruldu • ", "Stopped • ") : "") + saved + " / " + paths.Length +
+                             T(" PNG kaydedildi", " PNGs saved") + "   •   " + errors.Count +
+                             T(" hata", " errors");
+            Say(summary);
+            if (errors.Count > 0)
+                MessageBox.Show(this, summary + "\n\n" + string.Join("\n", errors.Take(8)), Brand);
+            if (saved > 0 && Ask(summary + "\n" + T("Klasörü aç?", "Open folder?")))
+                OpenDir(dir);
+        }
+        catch (Exception e)
+        {
+            Say(T("İşlem başarısız", "Operation failed"));
+            Error(e);
+        }
+        finally
+        {
+            Busy(false);
+        }
+    }
+    void Busy(bool value, bool group = false)
+    {
+        busy = value;
+        batching = group;
+        batch.Text = group ? T("Durdur", "Stop batch") : T("Toplu işlem…", "Batch export…");
+        Sync();
+    }
+    void Sync()
+    {
+        bool loaded = !busy && source != null, editable = loaded && output != null;
+        open.Enabled = !busy;
+        batch.Enabled = !busy || batching && !cancel;
+        remove.Enabled = fit.Enabled = minus.Enabled = plus.Enabled = loaded;
+        export.Enabled = compare.Enabled = erase.Enabled = recover.Enabled = brush.Enabled = editable;
+        undo.Enabled = editable && preview.CanUndo;
+        fit.Text = Math.Round(preview.zoom * 100) + "%";
+        compare.Text =
+            preview.compare ? T("Sonucu göster", "Show cutout") : T("Önce / sonra", "Before / after");
+        foreach (var b in new[] { erase, recover })
+        {
+            bool selected = editable && !preview.compare && (b == recover) == preview.restore;
+            b.BackColor = selected ? Accent : Card;
+            b.ForeColor = selected ? Navy : Ink;
+        }
+        preview.Enabled = !busy;
+    }
+    void Tool(bool restore)
+    {
+        preview.restore = restore;
+        preview.compare = false;
+        preview.Invalidate();
+        Sync();
     }
     void Setup()
     {
-        preview =
-            Put(new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, BackColor = Card }, 28, 126, 470, 336);
-        var empty = L(T("JPG veya PNG seç", "Choose a JPG or PNG"), 65, 263, 340, 55, 24, true, Stone);
-        empty.BackColor = Card;
-        empty.BringToFront();
-        L(T("GÖRSEL", "IMAGE"), 526, 124, 260, 32, 14, true, Accent);
-        B(T("Görsel aç", "Open image"), 526, 171, 266,
-          () =>
-          {
-              if (busy)
-                  return;
-              var path = Pick("JPEG / PNG|*.jpg;*.jpeg;*.png");
-              if (path == null)
-                  return;
-              using (var img = Image.FromFile(path))
-              {
-                  if ((long)img.Width * img.Height > 24000000)
-                      throw new Exception("Max 24 MP");
-                  var fresh = new Bitmap(img);
-                  empty.Hide();
-                  preview.Image = fresh;
-                  if (source != null)
-                      source.Dispose();
-                  if (output != null)
-                      output.Dispose();
-                  output = null;
-                  source = fresh;
-                  Say(img.Width + " × " + img.Height);
-              }
-          });
-        B(T("Arka planı kaldır", "Remove background"), 526, 227, 266, Cut, true);
-        B(T("Önce / sonra", "Before / after"), 526, 283, 266,
-          () =>
-          {
-              if (output != null && !busy)
-                  preview.Image = preview.Image == source ? output : source;
-          });
-        B(T("PNG kaydet", "Save PNG"), 526, 339, 266,
-          () =>
-          {
-              if (output == null || busy)
-                  return;
-              using (var d = new SaveFileDialog { Filter = "PNG|*.png",
-                                                  FileName = "PixelMint.png" }) if (d.ShowDialog() ==
-                                                                                    DialogResult.OK)
-              {
-                  using (var f = new FileStream(d.FileName, FileMode.CreateNew))
-                      output.Save(f, ImageFormat.Png);
-                  Say(d.FileName);
-              }
-          });
-        L(T("İlk kullanımda model indirilir. Sonraki işlemler çevrimdışı.",
-            "One model download. Works offline afterwards."),
-          526, 394, 265, 72, 14, false, Stone);
-        FormClosing += (s, e) => e.Cancel = busy;
-        FormClosed += (s, e) =>
+        preview = Put(new Canvas(), 28, 119, 513, 284);
+        open = B(T("Görsel aç", "Open image"), 562, 119, 230,
+                 () =>
+                 {
+                     var path = Pick(Filter);
+                     if (path == null || !Discard())
+                         return;
+                     var next = LoadPhoto(path);
+                     var prev = source;
+                     var old = output;
+                     source = next;
+                     output = null;
+                     dirty = false;
+                     preview.Set(source, null);
+                     prev?.Dispose();
+                     old?.Dispose();
+                     Say(next.Width + " × " + next.Height + " px");
+                 });
+        remove = B(T("Arka planı kaldır", "Remove background"), 562, 170, 230, Cut, true);
+        compare = B("", 562, 221, 230,
+                    () =>
+                    {
+                        preview.compare = !preview.compare;
+                        preview.Invalidate();
+                        Sync();
+                    });
+        export = B(T("PNG kaydet", "Save PNG"), 562, 272, 230,
+                   () =>
+                   {
+                       using (var d = new SaveFileDialog { Filter = "PNG|*.png", FileName = "PixelMint.png",
+                                                           OverwritePrompt = false })
+                       {
+                           if (d.ShowDialog(this) != DialogResult.OK)
+                               return;
+                           WritePng(output, d.FileName);
+                           dirty = false;
+                           Say(d.FileName);
+                       }
+                   });
+        batch = B("", 562, 339, 230, Batch);
+        L(T("Bir kez model indir. Sonra çevrimdışı çalış.\nToplu işlem yeni PNG’ler üretir.",
+            "One model download, then offline.\nBatch export creates new PNGs."),
+          562, 389, 230, 87, 13, false, Stone);
+        erase = B(T("Sil", "Erase"), 28, 413, 87, () => Tool(false), false, 32);
+        recover = B(T("Geri getir", "Restore"), 121, 413, 105, () => Tool(true), false, 32);
+        undo = B(T("Geri al", "Undo"), 232, 413, 92, preview.Undo, false, 32);
+        minus = B("−", 352, 413, 45, () => preview.Zoom(preview.zoom / 1.5f), false, 32);
+        fit = B("100%", 403, 413, 87, () => preview.Zoom(1), false, 32);
+        plus = B("+", 496, 413, 45, () => preview.Zoom(preview.zoom * 1.5f), false, 32);
+        brushSize = L("", 28, 450, 162, 33, 14, true, Stone);
+        brush = Put(new TrackBar { Minimum = 1, Maximum = 100, Value = 12, TickStyle = TickStyle.None,
+                                   AutoSize = false },
+                    190, 451, 348, 31);
+        Action update = () =>
         {
-            if (source != null)
-                source.Dispose();
-            if (output != null)
-                output.Dispose();
+            preview.radius = brush.Value;
+            brushSize.Text = T("Fırça", "Brush") + "   " + (brush.Value * 2) + " px";
+            preview.Invalidate();
         };
+        update();
+        brush.ValueChanged += (o, e) => update();
+        preview.Changed = Sync;
+        preview.Edited = () => dirty = true;
+        KeyPreview = true;
+        KeyDown += (o, e) =>
+        {
+            if (e.Control && e.KeyCode == Keys.Z && undo.Enabled)
+            {
+                preview.Undo();
+                e.SuppressKeyPress = true;
+            }
+        };
+        FormClosing += (o, e) => e.Cancel = busy || !Discard();
+        FormClosed += (o, e) =>
+        {
+            source?.Dispose();
+            output?.Dispose();
+        };
+        Busy(false);
     }
     static void Test()
     {
@@ -463,6 +958,57 @@ class App : Form
             using (var dest = Apply(b, new float[N])) Assert(dest.GetPixel(14, 14).A == 0);
             using (var dest = Apply(b, Enumerable.Repeat(1f, N).ToArray()))
                 Assert(dest.GetPixel(14, 14).A >= 250);
+            using (var cut = Apply(b, new float[N]))
+            {
+                var pt = new PointF(14.5f, 14.5f);
+                byte[] mask = Alpha(cut);
+                Stroke(cut, b, pt, pt, 2, true);
+                Assert(cut.GetPixel(14, 14).R == 255 && cut.GetPixel(14, 14).A == 255);
+                Alpha(cut, mask, b);
+                Assert(cut.GetPixel(14, 14).A == 0);
+                var opaque = Alpha(b);
+                Alpha(cut, opaque, b);
+                Assert(cut.GetPixel(14, 14).R == 255 && cut.GetPixel(14, 14).A == 255);
+                b.SetPixel(14, 14, Color.FromArgb(94, 255, 0, 0));
+                Stroke(cut, b, new PointF(-5, -5), new PointF(40, 40), 2, true);
+                Assert(cut.GetPixel(14, 14).A == 94 && cut.GetPixel(13, 14).A == 0);
+                Stroke(cut, b, new PointF(30, 14), new PointF(-10, 14), 2, false);
+                Assert(cut.GetPixel(14, 14).A == 0 && b.GetPixel(14, 14).A == 94);
+            }
+            using (var solid = new Bitmap(60, 60)) using (var cut = new Bitmap(60, 60))
+            {
+                using (var g = Graphics.FromImage(solid)) g.Clear(Color.Blue);
+                Stroke(cut, solid, new PointF(1, 1), new PointF(58, 58), 5, true);
+                for (int i = 1; i < 58; i++)
+                    Assert(cut.GetPixel(i, i).A == 255);
+                Assert(cut.GetPixel(1, 40).A == 0);
+            }
+            string dir = Path.Combine(Path.GetTempPath(), "PixelMint-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string photo = Path.Combine(dir, "test.png"), bad = Path.Combine(dir, "bad.jpg");
+                string previous = Path.Combine(dir, "test-cutout.png");
+                WritePng(b, photo);
+                File.WriteAllText(previous, "keep");
+                File.WriteAllText(bad, "invalid");
+                var errors = new List<string>();
+                int count =
+                    ProcessFiles(new[] { photo, bad, photo }, dir, img => new Bitmap(img), () => false,
+                                 i =>
+                                 {},
+                                 errors);
+                Assert(count == 2 && errors.Count == 1 && File.ReadAllText(previous) == "keep");
+                using (var png = Image.FromFile(Path.Combine(dir, "test-cutout-3.png")))
+                    Assert(png.Size == b.Size);
+                int progress = 0;
+                Assert(ProcessFiles(new[] { photo, photo }, dir, img => new Bitmap(img), () => progress > 0,
+                                    i => progress = i, errors) == 1);
+            }
+            finally
+            {
+                Directory.Delete(dir, true);
+            }
         }
     }
 }

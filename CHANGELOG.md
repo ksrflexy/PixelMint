@@ -1,15 +1,13 @@
-## PixelMint 0.1.0 · Preview
+## PixelMint 0.2.0 · Windows x64 preview
 
-Local image cutouts and transparent PNG export with U²-Net and Windows ML.
+Your photos stay on your PC. After a one-time model download, processing works offline.
 
-JPG veya PNG görsellerin arka planını yerel yapay zekâyla kaldır.
+- Erase or restore edges with an adjustable soft brush, zoom, pan and undo.
+- Export multiple images to a folder without replacing existing files. Stop between images.
+- Reuse one Windows ML session per batch and keep going after a file error.
 
-**Windows 10/11 x64 · .NET Framework 4.8 · TR / EN**
+Fotoğrafların bilgisayarında kalır. Sil ve Geri getir fırçalarıyla kenarları düzelt, Ctrl+Z ile geri al veya çok sayıda fotoğrafı ayrı PNG dosyalarına aktar.
 
-Extract `PixelMint-win-x64.zip` and run `PixelMint.exe`. Unsigned preview. Keep Windows protections enabled.
+Extract the ZIP and run PixelMint.exe. Unsigned preview for Windows 10 2004 or later / Windows 11 x64, .NET Framework 4.8. Keep Windows protections enabled.
 
-ZIP’i ayıkla ve `PixelMint.exe` dosyasını aç. Bu ön sürüm imzasızdır. Windows güvenlik ayarlarını açık tut.
-
-[Usage / Kullanım](https://github.com/ksrflexy/PixelMint#başlangıç) · [Issues](https://github.com/ksrflexy/PixelMint/issues)
-
-Windows 10 version 2004 or later. One-time model download required.
+[Guide / Kullanım](https://github.com/ksrflexy/PixelMint#başlangıç) · [0.1.0](https://github.com/ksrflexy/PixelMint/releases/tag/v0.1.0)
